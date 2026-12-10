@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, Trash2, StickyNote, Search } from 'lucide-react';
 import Layout from '../components/Layout.jsx';
 import { useAuth } from '../auth/AuthContext.jsx';
@@ -24,6 +24,29 @@ const formatTime = (iso) => {
   }
 };
 
+// Wait for a pause in editing before reporting a save, so one burst of
+// typing sends one 'Note saved' event instead of one per keystroke.
+const NOTE_SAVED_DELAY_MS = 1500;
+
+const mergeFields = (a = [], b = []) => Array.from(new Set([...a, ...b]));
+
+// Report the written edit burst (if any) to Pendo and clear it.
+const flushNoteSaved = (burstRef) => {
+  const burst = burstRef.current;
+  if (!burst) return;
+  clearTimeout(burst.timer);
+  burstRef.current = null;
+  if (typeof pendo !== 'undefined') {
+    pendo.track('Note saved', {
+      noteId: burst.note.id,
+      fields_edited: burst.fields,
+      title_length: burst.note.title?.length || 0,
+      body_length: burst.note.body?.length || 0,
+      source: 'notes_page_autosave'
+    });
+  }
+};
+
 const titlePreview = (note) => note.title?.trim() || 'Untitled';
 const bodyPreview = (note) =>
   (note.body || '')
@@ -38,6 +61,10 @@ const Notes = () => {
   const [notes, setNotes] = useState(() => readNotes(userId));
   const [activeId, setActiveId] = useState(() => readNotes(userId)[0]?.id || null);
   const [query, setQuery] = useState('');
+  // Edit made in the editor that has not been written to storage yet
+  const pendingEditRef = useRef(null);
+  // Edits already written to storage, waiting to be reported as 'Note saved'
+  const savedBurstRef = useRef(null);
 
   // If the user changes (sign out / sign in in another tab), reload notes
   useEffect(() => {
@@ -49,7 +76,29 @@ const Notes = () => {
   // Persist on every change
   useEffect(() => {
     writeNotes(userId, notes);
+
+    // Only edits from the editor count as a note save (not create, delete, or load)
+    const edit = pendingEditRef.current;
+    if (!edit) return;
+    pendingEditRef.current = null;
+    const saved = notes.find((n) => n.id === edit.noteId);
+    if (!saved) return;
+
+    const burst = savedBurstRef.current;
+    if (burst && burst.note.id !== saved.id) {
+      flushNoteSaved(savedBurstRef);
+    }
+    const fields = mergeFields(savedBurstRef.current?.fields, edit.fields);
+    clearTimeout(savedBurstRef.current?.timer);
+    savedBurstRef.current = {
+      note: saved,
+      fields,
+      timer: setTimeout(() => flushNoteSaved(savedBurstRef), NOTE_SAVED_DELAY_MS)
+    };
   }, [notes, userId]);
+
+  // Report any written edits that are still waiting when the page closes
+  useEffect(() => () => flushNoteSaved(savedBurstRef), []);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -76,6 +125,14 @@ const Notes = () => {
 
   const handleUpdate = (patch) => {
     if (!activeNote) return;
+    const pending = pendingEditRef.current;
+    pendingEditRef.current = {
+      noteId: activeNote.id,
+      fields: mergeFields(
+        pending?.noteId === activeNote.id ? pending.fields : [],
+        Object.keys(patch)
+      )
+    };
     setNotes((prev) => upsertNote(prev, { ...activeNote, ...patch }));
   };
 
